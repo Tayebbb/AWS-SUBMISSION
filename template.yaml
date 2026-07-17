@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  ResearchPilot AI — autonomous research advisor.
+  EventBridge Scheduler -> Lambda -> Bedrock (Nova Micro) -> arXiv/PubMed ->
+  DynamoDB memory -> SES email digest. Built for the AWS Weekend Agent Challenge.
+
+Parameters:
+  SenderEmail:
+    Type: String
+    Description: SES-verified sender address for the daily digest.
+  RecipientEmail:
+    Type: String
+    Description: Recipient address for the daily digest.
+  UserInterests:
+    Type: String
+    Default: "large language model agents,serverless computing,protein structure prediction"
+    Description: Comma-separated long-term research interests.
+  ScheduleExpression:
+    Type: String
+    Default: "cron(0 7 * * ? *)"
+    Description: When the agent wakes up (default 07:00 UTC daily).
+  BedrockModelId:
+    Type: String
+    Default: "amazon.nova-micro-v1:0"
+    Description: Bedrock model used for planning and reasoning.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Timeout: 300
+    MemorySize: 512
+
+Resources:
+  MemoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-memory"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  ResearchPilotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-agent"
+      Description: Runs the full autonomous research-briefing workflow.
+      CodeUri: src/
+      Handler: lambda_handler.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MemoryTable
+          SENDER_EMAIL: !Ref SenderEmail
+          RECIPIENT_EMAIL: !Ref RecipientEmail
+          USER_INTERESTS: !Ref UserInterests
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          MAX_PAPERS_IN_DIGEST: "5"
+          MAX_RESULTS_PER_SOURCE: "25"
+          RECENCY_WINDOW_DAYS: "14"
+          HISTORY_LOOKBACK_RUNS: "7"
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: BedrockInvokeNovaMicro
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+            - Sid: MemoryTableAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt MemoryTable.Arn
+            - Sid: SendDigestEmail
+              Effect: Allow
+              Action:
+                - ses:SendEmail
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  ses:FromAddress: !Ref SenderEmail
+      Events:
+        MorningSchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "${AWS::StackName}-morning-run"
+            Description: Wakes the research agent every morning.
+            ScheduleExpression: !Ref ScheduleExpression
+            ScheduleExpressionTimezone: UTC
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+              MaximumEventAgeInSeconds: 3600
+
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-agent"
+      RetentionInDays: 14
+
+Outputs:
+  FunctionName:
+    Description: Lambda function running the agent.
+    Value: !Ref ResearchPilotFunction
+  MemoryTableName:
+    Description: DynamoDB table storing agent memory.
+    Value: !Ref MemoryTable
+  ScheduleExpressionUsed:
+    Description: Cron schedule that triggers the agent.
+    Value: !Ref ScheduleExpression
